@@ -342,6 +342,78 @@ function updateRecordUi() {
   if (on) { const s = Math.floor((Date.now() - recStart) / 1000); $('recTime').textContent = `${pad(Math.floor(s / 60))}:${pad(s % 60)}`; }
 }
 
+/* ---------- PIN-Sperre ---------- */
+// Sperrt die Oberfläche beim Start und nach 2 Minuten im Hintergrund.
+// Gespeichert wird nur ein gesalzener Hash der PIN, nie die PIN selbst.
+const LOCK_AFTER_MS = 2 * 60 * 1000;
+const pinData = () => JSON.parse(localStorage.getItem('pin') || 'null');
+const isLocked = () => !$('lock').hidden;
+const bytesToB64 = (bytes) => btoa(String.fromCharCode(...bytes));
+async function pinHash(pin, saltB64) {
+  const salt = Uint8Array.from(atob(saltB64), (c) => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 200000 }, key, 256);
+  return bytesToB64(new Uint8Array(bits));
+}
+async function setPin(pin) {
+  const salt = bytesToB64(crypto.getRandomValues(new Uint8Array(16)));
+  localStorage.setItem('pin', JSON.stringify({ salt, hash: await pinHash(pin, salt) }));
+  localStorage.removeItem('pinFails');
+}
+// Fingerabdruck gibt es nur in der Android-App (dort stellt sie die Brücke "AndroidApp" bereit).
+const bioAvailable = () => { try { return !!window.AndroidApp?.canBiometric?.(); } catch { return false; } };
+const bioEnabled = () => localStorage.getItem('bio') === '1' && bioAvailable();
+window.onBiometricUnlock = () => { if (isLocked()) { localStorage.removeItem('pinFails'); setLocked(false); } };
+function markActive() { if (!isLocked()) sessionStorage.setItem('lastActive', String(Date.now())); }
+function shouldLock() {
+  return !!pinData() && Date.now() - Number(sessionStorage.getItem('lastActive') || 0) > LOCK_AFTER_MS;
+}
+function setLocked(on) {
+  $('lock').hidden = !on;
+  $('app').inert = on;
+  if (on) {
+    if ($('dlgSettings').open) $('dlgSettings').close();
+    $('lockPin').value = ''; $('lockMsg').textContent = '';
+    $('btnBio').hidden = !bioEnabled();
+    if (bioEnabled()) window.AndroidApp.authenticate(); else $('lockPin').focus();
+  } else markActive();
+}
+async function tryUnlock() {
+  const fails = JSON.parse(localStorage.getItem('pinFails') || '{"n":0,"until":0}');
+  if (fails.until > Date.now()) {
+    $('lockMsg').textContent = `Zu viele Fehlversuche – bitte ${Math.ceil((fails.until - Date.now()) / 1000)} Sekunden warten.`;
+    return;
+  }
+  const data = pinData(), pin = $('lockPin').value;
+  if (!data || (await pinHash(pin, data.salt)) === data.hash) {
+    localStorage.removeItem('pinFails');
+    setLocked(false);
+    return;
+  }
+  fails.n += 1;
+  // ab dem 5. Fehlversuch Wartezeit: 30 s, 60 s, 120 s … höchstens 15 Minuten
+  fails.until = fails.n >= 5 ? Date.now() + Math.min(30000 * 2 ** (fails.n - 5), 900000) : 0;
+  localStorage.setItem('pinFails', JSON.stringify(fails));
+  $('lockPin').value = '';
+  $('lockMsg').textContent = fails.until ? 'Falsche PIN – zu viele Fehlversuche, bitte warten.' : 'Falsche PIN.';
+}
+async function resetApp() {
+  if (!confirm('App zurücksetzen? Dabei werden PIN, Einstellungen, Anmeldung und alle Einträge auf diesem Gerät gelöscht – auch solche, die noch nicht hochgeladen sind. Dateien in der OneDrive bleiben erhalten.')) return;
+  localStorage.clear(); sessionStorage.clear();
+  (await db()).close();
+  await new Promise((res) => { const r = indexedDB.deleteDatabase('notiz-inbox'); r.onsuccess = r.onerror = r.onblocked = res; });
+  location.replace(location.pathname);
+}
+function updatePinUi() {
+  const has = !!pinData();
+  $('pinState').textContent = has ? 'PIN-Sperre ist aktiv.' : 'Keine PIN gesetzt – die App öffnet ohne Sperre.';
+  $('btnPinSet').textContent = has ? 'PIN ändern' : 'PIN setzen';
+  $('btnPinRemove').hidden = !has;
+  $('setPin').value = '';
+  $('bioRow').hidden = !has || !bioAvailable();
+  $('setBio').checked = bioEnabled();
+}
+
 /* ---------- Oberfläche ---------- */
 function el(tag, props = {}, ...children) {
   const e = Object.assign(document.createElement(tag), props);
@@ -402,6 +474,7 @@ function openSettings() {
   const on = loggedIn();
   $('loginState').textContent = on ? 'Bei OneDrive angemeldet.' : 'Nicht bei OneDrive angemeldet.';
   $('btnLogin').hidden = on; $('btnLogout').hidden = !on;
+  updatePinUi();
   $('dlgSettings').showModal();
 }
 function saveSettings() {
@@ -414,6 +487,23 @@ function saveSettings() {
 }
 
 async function init() {
+  if (shouldLock()) setLocked(true); // vor allem anderen, damit nichts aufblitzt
+  $('frmLock').onsubmit = (e) => { e.preventDefault(); tryUnlock(); };
+  $('btnForgot').onclick = resetApp;
+  $('btnBio').onclick = () => window.AndroidApp.authenticate();
+  $('setBio').onchange = (e) => localStorage.setItem('bio', e.target.checked ? '1' : '0');
+  $('btnPinSet').onclick = async () => {
+    const pin = $('setPin').value;
+    if (!/^\d{4,8}$/.test(pin)) { alert('Die PIN muss aus 4 bis 8 Ziffern bestehen.'); return; }
+    await setPin(pin); markActive(); updatePinUi();
+  };
+  $('btnPinRemove').onclick = () => { localStorage.removeItem('pin'); localStorage.removeItem('pinFails'); localStorage.removeItem('bio'); updatePinUi(); };
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) markActive();
+    else if (!recorder && shouldLock()) setLocked(true); // eine laufende Aufnahme wird nicht unterbrochen
+  });
+  window.addEventListener('pagehide', markActive);
+  setInterval(() => { if (!document.hidden) markActive(); }, 15000);
   $('btnRecord').onclick = toggleRecord;
   $('btnCamera').onclick = () => $('inCamera').click();
   $('btnFile').onclick = () => $('inFile').click();

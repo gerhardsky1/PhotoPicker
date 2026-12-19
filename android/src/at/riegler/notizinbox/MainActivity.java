@@ -7,7 +7,11 @@ import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.DialogInterface;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 import android.net.Uri;
+import android.os.CancellationSignal;
 import android.os.Bundle;
 import android.provider.MediaStore;
 import android.view.WindowManager;
@@ -44,6 +48,7 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileCallback;
     private Uri cameraUri;
     private PermissionRequest pendingMic;
+    private boolean bioShowing;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -81,6 +86,37 @@ public class MainActivity extends Activity {
 
     /** Vom JavaScript aufrufbar: Bildschirm während der Aufnahme eingeschaltet lassen. */
     private class Bridge {
+        /** Ist am Gerät ein Fingerabdruck (oder eine andere Biometrie) eingerichtet? */
+        @JavascriptInterface
+        public boolean canBiometric() {
+            BiometricManager bm = getSystemService(BiometricManager.class);
+            return bm != null && bm.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS;
+        }
+
+        /** Zeigt die Fingerabdruck-Abfrage; bei Erfolg wird die Web-App entsperrt. */
+        @JavascriptInterface
+        public void authenticate() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (bioShowing || isFinishing()) return;
+                    bioShowing = true;
+                    BiometricPrompt prompt = new BiometricPrompt.Builder(MainActivity.this)
+                            .setTitle("Notiz-Inbox entsperren")
+                            .setNegativeButton("PIN verwenden", getMainExecutor(), new DialogInterface.OnClickListener() {
+                                @Override public void onClick(DialogInterface d, int which) { bioShowing = false; }
+                            })
+                            .build();
+                    prompt.authenticate(new CancellationSignal(), getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                        @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                            bioShowing = false;
+                            web.evaluateJavascript("window.onBiometricUnlock && window.onBiometricUnlock()", null);
+                        }
+                        @Override public void onAuthenticationError(int code, CharSequence msg) { bioShowing = false; }
+                    });
+                }
+            });
+        }
+
         @JavascriptInterface
         public void keepScreenOn(final boolean on) {
             runOnUiThread(new Runnable() {

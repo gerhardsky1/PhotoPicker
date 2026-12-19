@@ -10,6 +10,20 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<div id="lock" hidden>
+  <form id="frmLock">
+    <h2>Notiz-Inbox ist gesperrt</h2>
+    <label>PIN
+      <input id="lockPin" type="password" inputmode="numeric" pattern="[0-9]*" autocomplete="off">
+    </label>
+    <p id="lockMsg" class="err-text"></p>
+    <button type="submit">Entsperren</button>
+    <button type="button" id="btnBio" class="secondary-btn" hidden>Mit Fingerabdruck entsperren</button>
+    <button type="button" id="btnForgot" class="ghost small">PIN vergessen</button>
+  </form>
+</div>
+
+<div id="app">
 <header>
   <h1>Notiz-Inbox</h1>
   <button id="btnSettings" class="ghost" aria-label="Einstellungen">⚙︎ Einstellungen</button>
@@ -42,6 +56,7 @@
     <ul id="list"></ul>
   </section>
 </main>
+</div>
 
 <dialog id="dlgSettings">
   <form id="frmSettings" method="dialog">
@@ -69,6 +84,17 @@
     <p id="loginState" class="muted"></p>
     <button type="button" id="btnLogin" class="small">Bei OneDrive anmelden</button>
     <button type="button" id="btnLogout" class="small" hidden>Abmelden</button>
+
+    <h3>App-Sperre</h3>
+    <p id="pinState" class="muted"></p>
+    <label>Neue PIN (4–8 Ziffern)
+      <input id="setPin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off">
+    </label>
+    <button type="button" id="btnPinSet" class="small">PIN setzen</button>
+    <button type="button" id="btnPinRemove" class="small ghost" hidden>PIN entfernen</button>
+    <label id="bioRow" class="check" hidden>
+      <input id="setBio" type="checkbox"> Auch mit Fingerabdruck entsperren
+    </label>
 
     <div class="dlg-actions">
       <button type="button" id="btnCancel" class="ghost">Abbrechen</button>
