@@ -25,3 +25,11 @@ Einträge bleiben am Gerät gespeichert, bis der Upload geklappt hat (auch ohne 
 - API-Schlüssel und Anmeldung werden nur lokal im Browser des Geräts gespeichert, nicht im Repository.
 - Transkription bis ca. 14 MB pro Datei (rund 55 Minuten Aufnahme). Größere Dateien lassen sich „ohne Transkript“ hochladen.
 - Während der Aufnahme die App im Vordergrund lassen; der Bildschirm bleibt dabei eingeschaltet.
+
+## Android-APK
+
+Im Ordner `android/` liegt eine native Hülle (WebView), die dieselbe App als installierbare APK verpackt – ohne Hosting.
+Bauen: `ANDROID_SDK=… KEYSTORE=… KEYPASS=… android/build.sh` (benötigt Android-SDK mit Plattform 35 und Build-Tools 35.0.0, ab Android 10).
+
+Für die APK lautet die Umleitungs-URI in der Microsoft-App-Registrierung (Typ SPA):
+`https://appassets.androidplatform.net/index.html`

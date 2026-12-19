@@ -247,10 +247,12 @@ async function addItem(blob, kind, mime, ext) {
   processAll();
 }
 async function addFile(file) {
-  const mime = (file.type || '').split(';')[0];
+  const nameExt = file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : '';
+  // Manche Android-Dateiauswahlen liefern keinen Typ – dann aus der Endung ableiten
+  const mime = (file.type || '').split(';')[0] || Object.keys(EXT_BY_MIME).find((m) => EXT_BY_MIME[m] === nameExt) || '';
   const kind = mime.startsWith('audio/') ? 'audio' : mime === 'application/pdf' ? 'pdf' : mime.startsWith('image/') ? 'bild' : null;
   if (!kind) { alert(`Nicht unterstützter Dateityp: ${file.name}`); return; }
-  const ext = EXT_BY_MIME[mime] || (file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : 'bin');
+  const ext = EXT_BY_MIME[mime] || nameExt || 'bin';
   await addItem(file, kind, mime, ext);
 }
 
@@ -318,6 +320,7 @@ async function toggleRecord() {
     stream.getTracks().forEach((t) => t.stop());
     clearInterval(recTimer);
     wakeLock?.release().catch(() => {}); wakeLock = null;
+    window.AndroidApp?.keepScreenOn(false);
     const mime = (recorder.mimeType || type || 'audio/webm').split(';')[0];
     recorder = null; updateRecordUi();
     const blob = new Blob(recChunks, { type: mime });
@@ -327,6 +330,7 @@ async function toggleRecord() {
   recStart = Date.now();
   recTimer = setInterval(updateRecordUi, 500);
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* optional */ }
+  window.AndroidApp?.keepScreenOn(true); // nur in der Android-App vorhanden
   updateRecordUi();
 }
 function updateRecordUi() {
@@ -435,7 +439,7 @@ async function init() {
   items = (await dbAll()).sort((a, b) => b.created - a.created);
   render();
   try { await handleRedirect(); } catch (e) { alert(e.message); }
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && !window.AndroidApp) navigator.serviceWorker.register('sw.js').catch(() => {});
   navigator.storage?.persist?.().catch(() => {});
   await retry(['netz', 'auth', 'config'].filter((k) => k !== 'auth' || loggedIn()));
 }
