@@ -89,3 +89,4 @@ code { overflow-wrap: anywhere; font-size: .85rem; }
 .secondary-btn { background: var(--card); color: var(--fg); border: 1px solid var(--border); }
 label.check { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
 label.check input { width: 1.2rem; height: 1.2rem; }
+label.check[hidden] { display: none; }
