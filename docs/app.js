@@ -1,0 +1,442 @@
+'use strict';
+/* Notiz-Inbox: Sprachaufnahmen und Handschrift mit Gemini transkribieren
+   und zusammen mit dem Original in einen OneDrive-Ordner legen. */
+
+const $ = (id) => document.getElementById(id);
+const DEFAULT_MODEL = 'gemini-flash-latest';
+const MAX_INLINE_BYTES = 14 * 1024 * 1024; // Gemini: Anfrage max. 20 MB (Base64 ≈ +33 %)
+const KEEP_DONE = 50;
+
+/* ---------- Einstellungen ---------- */
+const cfg = {
+  get geminiKey() { return localStorage.getItem('geminiKey') || ''; },
+  get geminiModel() { return localStorage.getItem('geminiModel') || DEFAULT_MODEL; },
+  get clientId() { return localStorage.getItem('clientId') || ''; },
+  get folder() { return localStorage.getItem('folder') || 'Notizen'; },
+};
+const redirectUri = () => location.origin + location.pathname;
+
+class AppError extends Error {
+  constructor(message, kind) { super(message); this.kind = kind; } // kind: auth | config | netz | sonst
+}
+
+/* ---------- IndexedDB (Warteschlange, damit nichts verloren geht) ---------- */
+let dbPromise;
+function db() {
+  dbPromise ||= new Promise((resolve, reject) => {
+    const req = indexedDB.open('notiz-inbox', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('items', { keyPath: 'id' });
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return dbPromise;
+}
+async function dbOp(mode, fn) {
+  const d = await db();
+  return new Promise((resolve, reject) => {
+    const tx = d.transaction('items', mode);
+    const req = fn(tx.objectStore('items'));
+    tx.oncomplete = () => resolve(req && req.result);
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
+}
+const dbAll = () => dbOp('readonly', (s) => s.getAll());
+const dbPut = ({ busy, ...item }) => dbOp('readwrite', (s) => s.put(item)); // 'busy' ist nur Laufzeit-Zustand
+const dbDel = (id) => dbOp('readwrite', (s) => s.delete(id));
+
+/* ---------- Hilfsfunktionen ---------- */
+const pad = (n) => String(n).padStart(2, '0');
+function stamp(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
+}
+function cleanName(s) {
+  return s.replace(/["*:<>?/\\|#%~&{}\r\n\t]/g, ' ').replace(/\s+/g, ' ').replace(/[. ]+$/, '').trim().slice(0, 60).trim();
+}
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1]);
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+const KIND_LABEL = { audio: 'Sprachaufnahme', bild: 'Handschrift', pdf: 'Handschrift (PDF)' };
+const EXT_BY_MIME = {
+  'audio/mp4': 'm4a', 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3',
+  'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/aac': 'aac', 'audio/flac': 'flac',
+  'audio/x-m4a': 'm4a', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp',
+  'image/heic': 'heic', 'application/pdf': 'pdf',
+};
+async function fetchNet(url, opts) {
+  try { return await fetch(url, opts); }
+  catch (e) { throw new AppError('Keine Verbindung – wird später erneut versucht.', 'netz'); }
+}
+
+/* ---------- Gemini ---------- */
+const PROMPT_AUDIO = `Transkribiere diese Sprachaufnahme wortgetreu in der gesprochenen Sprache (meist Deutsch, teils österreichischer Dialekt – in Standardsprache wiedergeben). Setze Satzzeichen und sinnvolle Absätze, lasse Füllwörter wie "äh" weg, erfinde nichts dazu. Unverständliche Stellen markiere mit [unverständlich].`;
+const PROMPT_HAND = `Lies diese handschriftliche Aufzeichnung und gib den Text vollständig und wortgetreu als Markdown wieder. Erhalte die Struktur (Überschriften, Aufzählungen, Einrückungen, Tabellen). Skizzen beschreibe kurz in eckigen Klammern, z. B. [Skizze: …]. Unleserliche Stellen markiere mit [unleserlich], unsichere Wörter mit nachgestelltem [?]. Erfinde nichts dazu.`;
+const PROMPT_FORMAT = `
+
+Antwortformat – genau so, ohne Einleitung:
+TITEL: <aussagekräftiger Titel, höchstens 6 Wörter>
+
+<der Text>`;
+
+async function scaleImage(blob) {
+  // Verkleinert große Fotos für die Erkennung; das Original bleibt für den Upload erhalten.
+  try {
+    const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+    const max = 2400, f = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * f); c.height = Math.round(bmp.height * f);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    const out = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.88));
+    return out || blob;
+  } catch { return blob; }
+}
+
+async function transcribe(item) {
+  if (!cfg.geminiKey) throw new AppError('Gemini-API-Schlüssel fehlt (Einstellungen).', 'config');
+  let blob = item.blob, mime = item.mime;
+  if (item.kind === 'bild') { blob = await scaleImage(blob); if (blob !== item.blob) mime = 'image/jpeg'; }
+  if (blob.size > MAX_INLINE_BYTES) {
+    throw new AppError(`Datei zu groß für die Transkription (${(blob.size / 1048576).toFixed(1)} MB, max. 14 MB).`, 'sonst');
+  }
+  const body = {
+    contents: [{ parts: [
+      { inline_data: { mime_type: mime, data: await blobToBase64(blob) } },
+      { text: (item.kind === 'audio' ? PROMPT_AUDIO : PROMPT_HAND) + PROMPT_FORMAT },
+    ] }],
+    generationConfig: { temperature: 0 },
+  };
+  const res = await fetchNet(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.geminiModel)}:generateContent`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.geminiKey }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = data.error?.message || `HTTP ${res.status}`;
+    throw new AppError(`Gemini: ${msg}`, res.status === 400 || res.status === 403 || res.status === 404 ? 'config' : 'sonst');
+  }
+  const cand = data.candidates?.[0];
+  let text = (cand?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('').trim();
+  if (!text) throw new AppError(`Gemini lieferte keinen Text (${cand?.finishReason || data.promptFeedback?.blockReason || 'unbekannt'}).`, 'sonst');
+  let title = '';
+  const m = text.match(/^\s*TITEL:\s*(.+)\n?/i);
+  if (m) { title = m[1].replace(/[*_`#]/g, '').trim(); text = text.slice(m[0].length).trim(); }
+  if (cand.finishReason === 'MAX_TOKENS') text += '\n\n[Transkript abgeschnitten – Längenlimit des Modells erreicht]';
+  return { title, text };
+}
+
+async function loadModels() {
+  const key = $('setGeminiKey').value.trim();
+  if (!key) throw new AppError('Bitte zuerst den API-Schlüssel eintragen.', 'config');
+  const res = await fetchNet('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': key } });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new AppError(data.error?.message || `HTTP ${res.status}`, 'config');
+  return (data.models || [])
+    .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+    .map((m) => m.name.replace(/^models\//, ''));
+}
+
+/* ---------- OneDrive (Microsoft Graph, OAuth 2.0 mit PKCE) ---------- */
+const AUTH_BASE = 'https://login.microsoftonline.com/common/oauth2/v2.0';
+const SCOPE = 'Files.ReadWrite offline_access';
+const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const randomString = () => b64url(crypto.getRandomValues(new Uint8Array(32)));
+const loggedIn = () => !!localStorage.getItem('msRefresh') || Number(localStorage.getItem('msExpires')) > Date.now();
+
+async function login() {
+  if (!cfg.clientId) throw new AppError('Client-ID fehlt (Einstellungen).', 'config');
+  const verifier = randomString(), state = randomString();
+  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  localStorage.setItem('pkce', JSON.stringify({ verifier, state }));
+  const p = new URLSearchParams({
+    client_id: cfg.clientId, response_type: 'code', redirect_uri: redirectUri(), response_mode: 'query',
+    scope: SCOPE, code_challenge: challenge, code_challenge_method: 'S256', state,
+  });
+  location.assign(`${AUTH_BASE}/authorize?${p}`);
+}
+function logout() {
+  ['msAccess', 'msExpires', 'msRefresh'].forEach((k) => localStorage.removeItem(k));
+}
+async function tokenRequest(params) {
+  const res = await fetchNet(`${AUTH_BASE}/token`, {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: cfg.clientId, ...params }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new AppError(`Microsoft-Anmeldung: ${data.error_description || data.error || res.status}`, 'auth');
+  localStorage.setItem('msAccess', data.access_token);
+  localStorage.setItem('msExpires', String(Date.now() + (data.expires_in - 60) * 1000));
+  if (data.refresh_token) localStorage.setItem('msRefresh', data.refresh_token);
+  return data.access_token;
+}
+async function handleRedirect() {
+  const q = new URLSearchParams(location.search);
+  if (!q.has('code') && !q.has('error')) return;
+  const pkce = JSON.parse(localStorage.getItem('pkce') || 'null');
+  localStorage.removeItem('pkce');
+  history.replaceState(null, '', location.pathname);
+  if (q.has('error')) throw new AppError(`Microsoft-Anmeldung: ${q.get('error_description') || q.get('error')}`, 'auth');
+  if (!pkce || pkce.state !== q.get('state')) throw new AppError('Microsoft-Anmeldung: ungültige Antwort (state).', 'auth');
+  await tokenRequest({ grant_type: 'authorization_code', code: q.get('code'), redirect_uri: redirectUri(), code_verifier: pkce.verifier });
+}
+async function getToken() {
+  if (Number(localStorage.getItem('msExpires')) > Date.now()) return localStorage.getItem('msAccess');
+  const refresh = localStorage.getItem('msRefresh');
+  if (!refresh) throw new AppError('Nicht bei OneDrive angemeldet (Einstellungen).', 'auth');
+  try {
+    return await tokenRequest({ grant_type: 'refresh_token', refresh_token: refresh, scope: SCOPE });
+  } catch (e) {
+    if (e.kind === 'auth') { logout(); throw new AppError('OneDrive-Anmeldung abgelaufen – bitte neu anmelden.', 'auth'); }
+    throw e;
+  }
+}
+
+async function graphError(res) {
+  const data = await res.json().catch(() => ({}));
+  const kind = res.status === 401 ? 'auth' : 'sonst';
+  if (res.status === 401) { localStorage.removeItem('msAccess'); localStorage.removeItem('msExpires'); }
+  return new AppError(`OneDrive: ${data.error?.message || 'HTTP ' + res.status}`, kind);
+}
+async function uploadFile(name, blob) {
+  const token = await getToken();
+  const path = [...cfg.folder.split('/'), name].map((s) => s.trim()).filter(Boolean).map(encodeURIComponent).join('/');
+  const base = `https://graph.microsoft.com/v1.0/me/drive/root:/${path}:`;
+  if (blob.size <= 4 * 1024 * 1024) {
+    const res = await fetchNet(`${base}/content?@microsoft.graph.conflictBehavior=rename`, {
+      method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': blob.type || 'application/octet-stream' }, body: blob,
+    });
+    if (!res.ok) throw await graphError(res);
+    return;
+  }
+  // Große Dateien: Upload-Sitzung in Teilen (Vielfache von 320 KiB)
+  const sres = await fetchNet(`${base}/createUploadSession`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'rename' } }),
+  });
+  if (!sres.ok) throw await graphError(sres);
+  const { uploadUrl } = await sres.json();
+  const CHUNK = 320 * 1024 * 10;
+  for (let start = 0; start < blob.size; start += CHUNK) {
+    const end = Math.min(start + CHUNK, blob.size);
+    const res = await fetchNet(uploadUrl, {
+      method: 'PUT', headers: { 'Content-Range': `bytes ${start}-${end - 1}/${blob.size}` }, body: blob.slice(start, end),
+    });
+    if (!res.ok) throw await graphError(res);
+  }
+}
+
+function markdownFor(item, baseName) {
+  const d = new Date(item.created);
+  const date = `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `# ${item.title || KIND_LABEL[item.kind]}\n\n- Datum: ${date}\n- Typ: ${KIND_LABEL[item.kind]}\n- Original: ${baseName}.${item.ext}\n\n${item.text}\n`;
+}
+
+/* ---------- Verarbeitung ---------- */
+let items = [];
+let running = false;
+
+async function addItem(blob, kind, mime, ext) {
+  const item = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, kind, blob, mime, ext,
+    created: Date.now(), title: '', text: '', stage: 'transkribieren', error: null, errorKind: null };
+  items.unshift(item);
+  await dbPut(item);
+  render();
+  processAll();
+}
+async function addFile(file) {
+  const mime = (file.type || '').split(';')[0];
+  const kind = mime.startsWith('audio/') ? 'audio' : mime === 'application/pdf' ? 'pdf' : mime.startsWith('image/') ? 'bild' : null;
+  if (!kind) { alert(`Nicht unterstützter Dateityp: ${file.name}`); return; }
+  const ext = EXT_BY_MIME[mime] || (file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : 'bin');
+  await addItem(file, kind, mime, ext);
+}
+
+async function processItem(item) {
+  if (item.stage === 'transkribieren') {
+    const r = await transcribe(item);
+    item.title = r.title; item.text = r.text; item.stage = 'hochladen';
+    await dbPut(item); render();
+  }
+  if (item.stage === 'hochladen') {
+    const title = cleanName(item.title);
+    const baseName = `${stamp(item.created)}_${title || KIND_LABEL[item.kind].replace(/[ ()]/g, '')}`;
+    if (!item.origUploaded) {
+      await uploadFile(`${baseName}.${item.ext}`, item.blob);
+      item.origUploaded = true; await dbPut(item);
+    }
+    if (!item.noText) {
+      await uploadFile(`${baseName}.md`, new Blob([markdownFor(item, baseName)], { type: 'text/markdown' }));
+    }
+    item.stage = 'fertig'; item.blob = null; item.fileName = baseName;
+    await dbPut(item);
+  }
+}
+async function processAll() {
+  if (running) return;
+  running = true;
+  try {
+    for (;;) {
+      const item = items.filter((i) => i.stage !== 'fertig' && !i.error && !i.busy).pop(); // älteste zuerst
+      if (!item) break;
+      item.busy = true; render();
+      try { await processItem(item); }
+      catch (e) {
+        item.error = e.message || String(e); item.errorKind = e.kind || 'sonst';
+        await dbPut(item);
+      }
+      delete item.busy; render();
+    }
+    // Alte, erledigte Einträge aufräumen
+    const done = items.filter((i) => i.stage === 'fertig');
+    for (const old of done.slice(KEEP_DONE)) { items = items.filter((i) => i !== old); await dbDel(old.id); }
+  } finally { running = false; render(); }
+}
+async function retry(kinds) {
+  for (const i of items) {
+    if (i.error && (!kinds || kinds.includes(i.errorKind))) { i.error = null; i.errorKind = null; await dbPut(i); }
+  }
+  render(); processAll();
+}
+
+/* ---------- Aufnahme ---------- */
+let recorder = null, recChunks = [], recStart = 0, recTimer = null, wakeLock = null;
+
+async function toggleRecord() {
+  if (recorder) { recorder.stop(); return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch (e) { alert('Kein Zugriff auf das Mikrofon: ' + e.message); return; }
+  const type = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus']
+    .find((t) => MediaRecorder.isTypeSupported(t)) || '';
+  recorder = new MediaRecorder(stream, { ...(type && { mimeType: type }), audioBitsPerSecond: 32000 });
+  recChunks = [];
+  recorder.ondataavailable = (e) => { if (e.data.size) recChunks.push(e.data); };
+  recorder.onstop = async () => {
+    stream.getTracks().forEach((t) => t.stop());
+    clearInterval(recTimer);
+    wakeLock?.release().catch(() => {}); wakeLock = null;
+    const mime = (recorder.mimeType || type || 'audio/webm').split(';')[0];
+    recorder = null; updateRecordUi();
+    const blob = new Blob(recChunks, { type: mime });
+    if (blob.size) await addItem(blob, 'audio', mime, EXT_BY_MIME[mime] || 'webm');
+  };
+  recorder.start(1000);
+  recStart = Date.now();
+  recTimer = setInterval(updateRecordUi, 500);
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* optional */ }
+  updateRecordUi();
+}
+function updateRecordUi() {
+  const on = !!recorder;
+  $('btnRecord').classList.toggle('active', on);
+  $('btnRecord').querySelector('.icon').textContent = on ? '■' : '●';
+  $('recLabel').textContent = on ? 'Aufnahme beenden' : 'Sprachaufnahme starten';
+  $('recTime').hidden = !on;
+  if (on) { const s = Math.floor((Date.now() - recStart) / 1000); $('recTime').textContent = `${pad(Math.floor(s / 60))}:${pad(s % 60)}`; }
+}
+
+/* ---------- Oberfläche ---------- */
+function el(tag, props = {}, ...children) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children);
+  return e;
+}
+function render() {
+  const missing = [];
+  if (!cfg.geminiKey) missing.push('Gemini-API-Schlüssel');
+  if (!cfg.clientId) missing.push('OneDrive-Client-ID');
+  else if (!loggedIn()) missing.push('OneDrive-Anmeldung');
+  $('hint').hidden = !missing.length;
+  $('hint').textContent = missing.length ? `Bitte in den Einstellungen ergänzen: ${missing.join(', ')}. Einträge bleiben bis dahin am Gerät gespeichert.` : '';
+
+  $('empty').hidden = items.length > 0;
+  $('list').replaceChildren(...items.map((item) => {
+    const d = new Date(item.created);
+    const meta = `${KIND_LABEL[item.kind]} · ${pad(d.getDate())}.${pad(d.getMonth() + 1)}. ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    let status, cls;
+    if (item.error) { status = item.error; cls = 'err'; }
+    else if (item.stage === 'fertig') { status = `✓ In OneDrive/${cfg.folder} abgelegt${item.noText ? ' (ohne Transkript)' : ''}`; cls = 'ok'; }
+    else if (item.busy) { status = item.stage === 'transkribieren' ? 'Wird transkribiert …' : 'Wird hochgeladen …'; cls = 'work'; }
+    else { status = 'Wartet …'; cls = 'work'; }
+    const li = el('li', { className: 'item' },
+      el('div', { className: 'top' },
+        el('span', { className: 'title', textContent: item.title || KIND_LABEL[item.kind] }),
+        el('span', { className: 'meta', textContent: meta })),
+      el('div', { className: `status ${cls}`, textContent: status }));
+    if (item.text) li.append(el('details', {}, el('summary', { textContent: 'Text anzeigen' }), el('pre', { textContent: item.text })));
+    const btns = el('div', { className: 'btns' });
+    if (item.error) {
+      btns.append(el('button', { className: 'small', textContent: 'Erneut versuchen',
+        onclick: async () => { item.error = null; item.errorKind = null; await dbPut(item); render(); processAll(); } }));
+      if (item.stage === 'transkribieren') {
+        btns.append(el('button', { className: 'small ghost', textContent: 'Ohne Transkript hochladen',
+          onclick: async () => { item.error = null; item.errorKind = null; item.noText = true; item.stage = 'hochladen'; await dbPut(item); render(); processAll(); } }));
+      }
+    }
+    if (!item.busy) {
+      btns.append(el('button', { className: 'small ghost', textContent: 'Entfernen',
+        onclick: async () => {
+          if (item.stage !== 'fertig' && !confirm('Dieser Eintrag wurde noch nicht in die OneDrive hochgeladen. Wirklich entfernen?')) return;
+          items = items.filter((i) => i !== item); await dbDel(item.id); render();
+        } }));
+    }
+    li.append(btns);
+    return li;
+  }));
+}
+
+function openSettings() {
+  $('setGeminiKey').value = cfg.geminiKey;
+  $('setGeminiModel').value = cfg.geminiModel;
+  $('setClientId').value = cfg.clientId;
+  $('setFolder').value = cfg.folder;
+  $('redirectUri').textContent = redirectUri();
+  $('modelsMsg').textContent = '';
+  const on = loggedIn();
+  $('loginState').textContent = on ? 'Bei OneDrive angemeldet.' : 'Nicht bei OneDrive angemeldet.';
+  $('btnLogin').hidden = on; $('btnLogout').hidden = !on;
+  $('dlgSettings').showModal();
+}
+function saveSettings() {
+  localStorage.setItem('geminiKey', $('setGeminiKey').value.trim());
+  localStorage.setItem('geminiModel', $('setGeminiModel').value.trim() || DEFAULT_MODEL);
+  const newId = $('setClientId').value.trim();
+  if (newId !== cfg.clientId) logout();
+  localStorage.setItem('clientId', newId);
+  localStorage.setItem('folder', $('setFolder').value.trim().replace(/^\/+|\/+$/g, '') || 'Notizen');
+}
+
+async function init() {
+  $('btnRecord').onclick = toggleRecord;
+  $('btnCamera').onclick = () => $('inCamera').click();
+  $('btnFile').onclick = () => $('inFile').click();
+  for (const id of ['inCamera', 'inFile']) {
+    $(id).onchange = async (e) => { for (const f of [...e.target.files]) await addFile(f); e.target.value = ''; };
+  }
+  $('btnSettings').onclick = openSettings;
+  $('btnCancel').onclick = () => $('dlgSettings').close();
+  $('frmSettings').onsubmit = () => { saveSettings(); retry(['config', 'auth']); };
+  $('btnLogin').onclick = async () => { saveSettings(); try { await login(); } catch (e) { alert(e.message); } };
+  $('btnLogout').onclick = () => { logout(); $('dlgSettings').close(); render(); };
+  $('btnModels').onclick = async () => {
+    $('modelsMsg').textContent = 'Lade …';
+    try {
+      const models = await loadModels();
+      $('modelList').replaceChildren(...models.map((m) => el('option', { value: m })));
+      $('modelsMsg').textContent = `${models.length} Modelle – im Feld „Modell“ auswählbar.`;
+    } catch (e) { $('modelsMsg').textContent = e.message; }
+  };
+  window.addEventListener('online', () => retry(['netz']));
+  window.addEventListener('beforeunload', (e) => { if (recorder) e.preventDefault(); });
+
+  items = (await dbAll()).sort((a, b) => b.created - a.created);
+  render();
+  try { await handleRedirect(); } catch (e) { alert(e.message); }
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  navigator.storage?.persist?.().catch(() => {});
+  await retry(['netz', 'auth', 'config'].filter((k) => k !== 'auth' || loggedIn()));
+}
+init();
