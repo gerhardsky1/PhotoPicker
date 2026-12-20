@@ -49,6 +49,7 @@ public class MainActivity extends Activity {
     private Uri cameraUri;
     private PermissionRequest pendingMic;
     private boolean bioShowing;
+    private String lastRecovered;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -149,7 +150,23 @@ public class MainActivity extends Activity {
 
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-            return false; // auch die Microsoft-Anmeldung bleibt in der App
+            // Die Rückleitung von der Microsoft-Anmeldung kommt als Server-Weiterleitung. Solche
+            // Weiterleitungen laufen nicht durch shouldInterceptRequest, also hier selbst neu laden.
+            if (request.isForMainFrame() && HOST.equals(request.getUrl().getHost())) {
+                view.loadUrl(request.getUrl().toString());
+                return true;
+            }
+            return false; // alles andere (auch die Microsoft-Anmeldung) bleibt normal in der App
+        }
+
+        @Override
+        public void onReceivedError(WebView view, WebResourceRequest request, android.webkit.WebResourceError error) {
+            // Sicherheitsnetz: Wurde die eigene App-Adresse doch im Netz gesucht, einmal lokal neu laden.
+            String url = request.getUrl().toString();
+            if (request.isForMainFrame() && HOST.equals(request.getUrl().getHost()) && !url.equals(lastRecovered)) {
+                lastRecovered = url;
+                view.loadUrl(url);
+            }
         }
     }
 
