@@ -3,7 +3,7 @@
    und zusammen mit dem Original in einen OneDrive-Ordner legen. */
 
 const $ = (id) => document.getElementById(id);
-const APP_VERSION = '1.4';
+const APP_VERSION = '1.5';
 const DEFAULT_MODEL = 'gemini-flash-latest';
 const MAX_INLINE_BYTES = 14 * 1024 * 1024; // Gemini: Anfrage max. 20 MB (Base64 ≈ +33 %)
 const KEEP_DONE = 50;
@@ -230,6 +230,44 @@ async function uploadFile(name, blob) {
   }
 }
 
+/* ---------- Ordner-Auswahl ---------- */
+let browsePath = '';
+async function listFolders(path) {
+  const token = await getToken();
+  const enc = path.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+  let url = `https://graph.microsoft.com/v1.0/me/drive/${enc ? `root:/${enc}:` : 'root'}/children?$select=name,folder&$top=200`;
+  const names = [];
+  while (url) {
+    const res = await fetchNet(url, { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) { const err = await graphError(res); err.status = res.status; throw err; }
+    const data = await res.json();
+    names.push(...(data.value || []).filter((v) => v.folder).map((v) => v.name));
+    url = data['@odata.nextLink'];
+  }
+  return names.sort((a, b) => a.localeCompare(b, 'de'));
+}
+async function showFolder(path) {
+  browsePath = path.split('/').filter(Boolean).join('/');
+  $('folderPath').textContent = 'OneDrive' + (browsePath ? ' / ' + browsePath.split('/').join(' / ') : ' (oberste Ebene)');
+  $('btnFolderUp').hidden = !browsePath;
+  $('folderList').replaceChildren();
+  $('folderMsg').textContent = 'Lade Ordner …';
+  try {
+    const names = await listFolders(browsePath);
+    $('folderMsg').textContent = names.length ? 'Unterordner – antippen zum Öffnen:' : 'Keine Unterordner.';
+    $('folderList').replaceChildren(...names.map((n) => el('li', {},
+      el('button', { type: 'button', textContent: '📁 ' + n, onclick: () => showFolder(browsePath ? `${browsePath}/${n}` : n) }))));
+  } catch (e) {
+    if (e.status === 404 && browsePath) return showFolder(''); // eingetragener Ordner existiert noch nicht
+    $('folderMsg').textContent = e.message;
+  }
+}
+function openFolderPicker() {
+  if (!loggedIn()) { alert('Bitte zuerst bei OneDrive anmelden.'); return; }
+  $('dlgFolder').showModal();
+  showFolder($('setFolder').value.trim());
+}
+
 function markdownFor(item, baseName) {
   const d = new Date(item.created);
   const date = `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -374,6 +412,7 @@ function setLocked(on) {
   $('lock').hidden = !on;
   $('app').inert = on;
   if (on) {
+    if ($('dlgFolder').open) $('dlgFolder').close();
     if ($('dlgSettings').open) $('dlgSettings').close();
     $('lockPin').value = ''; $('lockMsg').textContent = '';
     $('btnBio').hidden = !bioEnabled();
@@ -521,6 +560,13 @@ async function init() {
   }
   $('btnSettings').onclick = openSettings;
   $('btnCancel').onclick = () => $('dlgSettings').close();
+  $('btnBrowse').onclick = openFolderPicker;
+  $('btnFolderUp').onclick = () => showFolder(browsePath.split('/').slice(0, -1).join('/'));
+  $('btnFolderCancel').onclick = () => $('dlgFolder').close();
+  $('btnFolderUse').onclick = () => {
+    if (!browsePath) { alert('Bitte einen Ordner öffnen – die oberste Ebene der OneDrive kann nicht Zielordner sein.'); return; }
+    $('setFolder').value = browsePath; $('dlgFolder').close();
+  };
   $('frmSettings').onsubmit = () => { saveSettings(); retry(['config', 'auth']); };
   $('btnLogin').onclick = async () => { saveSettings(); try { await login(); } catch (e) { alert(e.message); } };
   $('btnLogout').onclick = () => { logout(); $('dlgSettings').close(); render(); };

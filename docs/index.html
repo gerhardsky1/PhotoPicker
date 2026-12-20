@@ -89,6 +89,7 @@
     <label>Zielordner in der OneDrive
       <input id="setFolder" type="text" autocomplete="off" placeholder="Notizen">
     </label>
+    <button type="button" id="btnBrowse" class="small">Ordner in der OneDrive auswählen …</button>
     <p class="muted">Umleitungs-URI für die App-Registrierung (Typ „Single-Page-Anwendung“):<br><code id="redirectUri"></code></p>
     <p id="loginState" class="muted"></p>
     <button type="button" id="btnLogin" class="small">Bei OneDrive anmelden</button>
@@ -111,6 +112,21 @@
       <button type="submit" id="btnSave">Speichern</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="dlgFolder">
+  <div class="dlg-body">
+    <h2>Zielordner auswählen</h2>
+    <p class="muted">Aktueller Ordner:</p>
+    <p id="folderPath" class="path"></p>
+    <button type="button" id="btnFolderUp" class="small ghost">↑ Eine Ebene höher</button>
+    <p id="folderMsg" class="muted"></p>
+    <ul id="folderList"></ul>
+    <div class="dlg-actions">
+      <button type="button" id="btnFolderCancel" class="ghost">Abbrechen</button>
+      <button type="button" id="btnFolderUse">Diesen Ordner verwenden</button>
+    </div>
+  </div>
 </dialog>
 
 <script src="app.js"></script>

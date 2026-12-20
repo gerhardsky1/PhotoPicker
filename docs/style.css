@@ -97,3 +97,11 @@ button.big.side {
   background: var(--card); color: var(--fg); border: 1px solid var(--border);
 }
 button.big.side .icon { width: auto; font-size: 1.2rem; }
+dialog { max-height: 92vh; overflow-y: auto; }
+.dlg-body { padding: 18px; }
+.path { font-weight: 600; overflow-wrap: anywhere; margin: 0 0 8px; }
+#folderList { list-style: none; margin: 8px 0 0; padding: 0; max-height: 45vh; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; }
+#folderList:empty { display: none; }
+#folderList li { border-bottom: 1px solid var(--border); }
+#folderList li:last-child { border-bottom: 0; }
+#folderList button { width: 100%; text-align: left; background: transparent; color: var(--fg); border-radius: 0; padding: 13px 12px; }
