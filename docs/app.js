@@ -3,6 +3,7 @@
    und zusammen mit dem Original in einen OneDrive-Ordner legen. */
 
 const $ = (id) => document.getElementById(id);
+const APP_VERSION = '1.3';
 const DEFAULT_MODEL = 'gemini-flash-latest';
 const MAX_INLINE_BYTES = 14 * 1024 * 1024; // Gemini: Anfrage max. 20 MB (Base64 ≈ +33 %)
 const KEEP_DONE = 50;
@@ -167,6 +168,7 @@ async function tokenRequest(params) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new AppError(`Microsoft-Anmeldung: ${data.error_description || data.error || res.status}`, 'auth');
+  localStorage.removeItem('loginError');
   localStorage.setItem('msAccess', data.access_token);
   localStorage.setItem('msExpires', String(Date.now() + (data.expires_in - 60) * 1000));
   if (data.refresh_token) localStorage.setItem('msRefresh', data.refresh_token);
@@ -427,7 +429,12 @@ function render() {
   else if (!loggedIn()) missing.push('OneDrive-Anmeldung');
   $('hint').hidden = !missing.length;
   $('hint').textContent = missing.length ? `Bitte in den Einstellungen ergänzen: ${missing.join(', ')}. Einträge bleiben bis dahin am Gerät gespeichert.` : '';
+  const loginError = !loggedIn() && localStorage.getItem('loginError');
+  if (loginError) { $('hint').hidden = false; $('hint').textContent = `OneDrive-Anmeldung fehlgeschlagen: ${loginError}`; renderList(); return; }
 
+  renderList();
+}
+function renderList() {
   $('empty').hidden = items.length > 0;
   $('list').replaceChildren(...items.map((item) => {
     const d = new Date(item.created);
@@ -473,6 +480,7 @@ function openSettings() {
   $('modelsMsg').textContent = '';
   const on = loggedIn();
   $('loginState').textContent = on ? 'Bei OneDrive angemeldet.' : 'Nicht bei OneDrive angemeldet.';
+  $('appVersion').textContent = `Version ${APP_VERSION}${window.AndroidApp ? ' (Android-App)' : ''}`;
   $('btnLogin').hidden = on; $('btnLogout').hidden = !on;
   updatePinUi();
   $('dlgSettings').showModal();
@@ -528,7 +536,8 @@ async function init() {
 
   items = (await dbAll()).sort((a, b) => b.created - a.created);
   render();
-  try { await handleRedirect(); } catch (e) { alert(e.message); }
+  try { await handleRedirect(); }
+  catch (e) { localStorage.setItem('loginError', e.message || String(e)); render(); alert(e.message); }
   if ('serviceWorker' in navigator && !window.AndroidApp) navigator.serviceWorker.register('sw.js').catch(() => {});
   navigator.storage?.persist?.().catch(() => {});
   await retry(['netz', 'auth', 'config'].filter((k) => k !== 'auth' || loggedIn()));
