@@ -90,3 +90,10 @@ code { overflow-wrap: anywhere; font-size: .85rem; }
 label.check { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
 label.check input { width: 1.2rem; height: 1.2rem; }
 label.check[hidden] { display: none; }
+.actions .row { display: grid; grid-template-columns: 1.5fr 1fr; gap: 10px; }
+button.big.side {
+  flex-direction: column; justify-content: center; gap: 4px; padding: 12px 8px;
+  text-align: center; font-size: .9rem; line-height: 1.25;
+  background: var(--card); color: var(--fg); border: 1px solid var(--border);
+}
+button.big.side .icon { width: auto; font-size: 1.2rem; }

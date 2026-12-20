@@ -3,7 +3,7 @@
    und zusammen mit dem Original in einen OneDrive-Ordner legen. */
 
 const $ = (id) => document.getElementById(id);
-const APP_VERSION = '1.3';
+const APP_VERSION = '1.4';
 const DEFAULT_MODEL = 'gemini-flash-latest';
 const MAX_INLINE_BYTES = 14 * 1024 * 1024; // Gemini: Anfrage max. 20 MB (Base64 ≈ +33 %)
 const KEEP_DONE = 50;
@@ -514,8 +514,9 @@ async function init() {
   setInterval(() => { if (!document.hidden) markActive(); }, 15000);
   $('btnRecord').onclick = toggleRecord;
   $('btnCamera').onclick = () => $('inCamera').click();
-  $('btnFile').onclick = () => $('inFile').click();
-  for (const id of ['inCamera', 'inFile']) {
+  $('btnAudio').onclick = () => $('inAudio').click();
+  $('btnPhoto').onclick = () => $('inPhoto').click();
+  for (const id of ['inCamera', 'inAudio', 'inPhoto']) {
     $(id).onchange = async (e) => { for (const f of [...e.target.files]) await addFile(f); e.target.value = ''; };
   }
   $('btnSettings').onclick = openSettings;

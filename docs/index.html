@@ -33,21 +33,30 @@
   <p id="hint" class="hint" hidden></p>
 
   <section class="actions">
-    <button id="btnRecord" class="big record">
-      <span class="icon" aria-hidden="true">●</span>
-      <span id="recLabel">Sprachaufnahme starten</span>
-      <span id="recTime" class="time" hidden>00:00</span>
-    </button>
-    <button id="btnCamera" class="big">
-      <span class="icon" aria-hidden="true">✎</span>
-      <span>Handschrift fotografieren</span>
-    </button>
-    <button id="btnFile" class="big secondary">
-      <span class="icon" aria-hidden="true">＋</span>
-      <span>Datei wählen (Bild, PDF, Audio)</span>
-    </button>
+    <div class="row">
+      <button id="btnRecord" class="big record">
+        <span class="icon" aria-hidden="true">●</span>
+        <span id="recLabel">Sprachaufnahme starten</span>
+        <span id="recTime" class="time" hidden>00:00</span>
+      </button>
+      <button id="btnAudio" class="big side">
+        <span class="icon" aria-hidden="true">⭱</span>
+        <span>Audiodatei hochladen</span>
+      </button>
+    </div>
+    <div class="row">
+      <button id="btnCamera" class="big">
+        <span class="icon" aria-hidden="true">✎</span>
+        <span>Handschrift fotografieren</span>
+      </button>
+      <button id="btnPhoto" class="big side">
+        <span class="icon" aria-hidden="true">⭱</span>
+        <span>Foto oder PDF hochladen</span>
+      </button>
+    </div>
     <input id="inCamera" type="file" accept="image/*" capture="environment" hidden>
-    <input id="inFile" type="file" accept="image/*,application/pdf,audio/*" multiple hidden>
+    <input id="inAudio" type="file" accept="audio/*" multiple hidden>
+    <input id="inPhoto" type="file" accept="image/*,application/pdf" multiple hidden>
   </section>
 
   <section>
