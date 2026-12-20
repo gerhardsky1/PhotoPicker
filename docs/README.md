@@ -5,7 +5,9 @@ Kleine Web-App (PWA) fürs Android-Handy:
 - **Sprachaufnahme** aufnehmen → Gemini transkribiert → Audio + Transkript landen in der OneDrive
 - **Handschrift** fotografieren oder als Bild/PDF wählen → Gemini liest den Text → Original + Text landen im selben Ordner
 
-Pro Eintrag entstehen zwei Dateien, z. B. `2026-12-19_14-30-05_Titel.m4a` und `2026-12-19_14-30-05_Titel.md`.
+**Besprechung:** Aufnahme starten, am Ende fragt die App, ob auch handschriftliche Notizen fotografiert werden sollen. Alles zusammen wird zu einem PDF (Handschrift-Text, Transkript, Fotos als Anhang).
+
+In der OneDrive landen pro Eintrag das PDF (wahlweise auch Markdown) und die Originale, z. B. `2026-12-19_14-30-05_Titel.pdf`, `…_Titel.m4a`, `…_Titel_Seite-1.jpg`.
 Einträge bleiben am Gerät gespeichert, bis der Upload geklappt hat (auch ohne Netz).
 
 ## Einrichtung (einmalig)

@@ -105,3 +105,6 @@ dialog { max-height: 92vh; overflow-y: auto; }
 #folderList li { border-bottom: 1px solid var(--border); }
 #folderList li:last-child { border-bottom: 0; }
 #folderList button { width: 100%; text-align: left; background: transparent; color: var(--fg); border-radius: 0; padding: 13px 12px; }
+.stack { display: grid; gap: 10px; margin-top: 14px; }
+.stack button { padding: 14px; }
+select { display: block; width: 100%; margin-top: 4px; padding: 9px 10px; font: inherit; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--fg); }

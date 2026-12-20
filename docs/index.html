@@ -90,6 +90,13 @@
       <input id="setFolder" type="text" autocomplete="off" placeholder="Notizen">
     </label>
     <button type="button" id="btnBrowse" class="small">Ordner in der OneDrive auswählen …</button>
+    <label>Ergebnis ablegen als
+      <select id="setFormat">
+        <option value="pdf">PDF</option>
+        <option value="md">Markdown-Textdatei</option>
+        <option value="beides">PDF und Markdown</option>
+      </select>
+    </label>
     <p class="muted">Umleitungs-URI für die App-Registrierung (Typ „Single-Page-Anwendung“):<br><code id="redirectUri"></code></p>
     <p id="loginState" class="muted"></p>
     <button type="button" id="btnLogin" class="small">Bei OneDrive anmelden</button>
@@ -114,6 +121,20 @@
   </form>
 </dialog>
 
+<dialog id="dlgPages">
+  <div class="dlg-body">
+    <h2 id="pagesTitle"></h2>
+    <p id="pagesText"></p>
+    <p id="pagesCount" class="muted"></p>
+    <div class="stack">
+      <button type="button" id="btnPagesCamera">✎ Handschrift fotografieren</button>
+      <button type="button" id="btnPagesFile" class="secondary-btn">Foto oder PDF wählen</button>
+      <button type="button" id="btnPagesDone" class="secondary-btn"></button>
+      <button type="button" id="btnPagesLater" class="ghost small">Später fortsetzen</button>
+    </div>
+  </div>
+</dialog>
+
 <dialog id="dlgFolder">
   <div class="dlg-body">
     <h2>Zielordner auswählen</h2>
@@ -129,6 +150,7 @@
   </div>
 </dialog>
 
+<script src="jspdf.umd.min.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

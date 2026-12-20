@@ -3,7 +3,7 @@
    und zusammen mit dem Original in einen OneDrive-Ordner legen. */
 
 const $ = (id) => document.getElementById(id);
-const APP_VERSION = '1.5';
+const APP_VERSION = '2.0';
 const DEFAULT_MODEL = 'gemini-flash-latest';
 const MAX_INLINE_BYTES = 14 * 1024 * 1024; // Gemini: Anfrage max. 20 MB (Base64 ≈ +33 %)
 const KEEP_DONE = 50;
@@ -14,6 +14,7 @@ const cfg = {
   get geminiModel() { return localStorage.getItem('geminiModel') || DEFAULT_MODEL; },
   get clientId() { return localStorage.getItem('clientId') || ''; },
   get folder() { return localStorage.getItem('folder') || 'Notizen'; },
+  get format() { return localStorage.getItem('format') || 'pdf'; }, // pdf | md | beides
 };
 const redirectUri = () => location.origin + location.pathname;
 
@@ -62,7 +63,10 @@ function blobToBase64(blob) {
     r.readAsDataURL(blob);
   });
 }
-const KIND_LABEL = { audio: 'Sprachaufnahme', bild: 'Handschrift', pdf: 'Handschrift (PDF)' };
+const KIND_LABEL = { besprechung: 'Besprechung', audio: 'Sprachaufnahme', hand: 'Handschrift', bild: 'Handschrift', pdf: 'Handschrift (PDF)' };
+const kindOf = (item) => (item.audio && item.pages?.length ? 'besprechung' : item.audio ? 'audio' : item.pages?.length ? 'hand' : item.kind);
+const kindLabel = (item) => KIND_LABEL[kindOf(item)] || 'Eintrag';
+const textOf = (item) => [item.handText, item.audioText].filter(Boolean).join('\n\n———\n\n') || item.text || '';
 const EXT_BY_MIME = {
   'audio/mp4': 'm4a', 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3',
   'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/aac': 'aac', 'audio/flac': 'flac',
@@ -77,6 +81,7 @@ async function fetchNet(url, opts) {
 /* ---------- Gemini ---------- */
 const PROMPT_AUDIO = `Transkribiere diese Sprachaufnahme wortgetreu in der gesprochenen Sprache (meist Deutsch, teils österreichischer Dialekt – in Standardsprache wiedergeben). Setze Satzzeichen und sinnvolle Absätze, lasse Füllwörter wie "äh" weg, erfinde nichts dazu. Unverständliche Stellen markiere mit [unverständlich].`;
 const PROMPT_HAND = `Lies diese handschriftliche Aufzeichnung und gib den Text vollständig und wortgetreu als Markdown wieder. Erhalte die Struktur (Überschriften, Aufzählungen, Einrückungen, Tabellen). Skizzen beschreibe kurz in eckigen Klammern, z. B. [Skizze: …]. Unleserliche Stellen markiere mit [unleserlich], unsichere Wörter mit nachgestelltem [?]. Erfinde nichts dazu.`;
+const PROMPT_PAGES = ` Die Dateien sind die Seiten derselben Aufzeichnung in der richtigen Reihenfolge; gib sie als einen zusammenhängenden Text wieder.`;
 const PROMPT_FORMAT = `
 
 Antwortformat – genau so, ohne Einleitung:
@@ -84,36 +89,32 @@ TITEL: <aussagekräftiger Titel, höchstens 6 Wörter>
 
 <der Text>`;
 
-async function scaleImage(blob) {
-  // Verkleinert große Fotos für die Erkennung; das Original bleibt für den Upload erhalten.
+async function scaleImage(blob, max = 2400, quality = 0.88) {
+  // Verkleinert große Fotos; das Original bleibt für den Upload erhalten.
   try {
     const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
-    const max = 2400, f = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    const f = Math.min(1, max / Math.max(bmp.width, bmp.height));
     const c = document.createElement('canvas');
     c.width = Math.round(bmp.width * f); c.height = Math.round(bmp.height * f);
     c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-    const out = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.88));
-    return out || blob;
-  } catch { return blob; }
+    const out = await new Promise((res) => c.toBlob(res, 'image/jpeg', quality));
+    return out ? { blob: out, mime: 'image/jpeg', width: c.width, height: c.height } : { blob, mime: blob.type };
+  } catch { return { blob, mime: blob.type }; }
 }
 
-async function transcribe(item) {
+async function geminiCall(files, prompt) {
   if (!cfg.geminiKey) throw new AppError('Gemini-API-Schlüssel fehlt (Einstellungen).', 'config');
-  let blob = item.blob, mime = item.mime;
-  if (item.kind === 'bild') { blob = await scaleImage(blob); if (blob !== item.blob) mime = 'image/jpeg'; }
-  if (blob.size > MAX_INLINE_BYTES) {
-    throw new AppError(`Datei zu groß für die Transkription (${(blob.size / 1048576).toFixed(1)} MB, max. 14 MB).`, 'sonst');
+  const total = files.reduce((n, f) => n + f.blob.size, 0);
+  if (total > MAX_INLINE_BYTES) {
+    throw new AppError(`Zu groß für die Transkription (${(total / 1048576).toFixed(1)} MB, max. 14 MB).`, 'sonst');
   }
-  const body = {
-    contents: [{ parts: [
-      { inline_data: { mime_type: mime, data: await blobToBase64(blob) } },
-      { text: (item.kind === 'audio' ? PROMPT_AUDIO : PROMPT_HAND) + PROMPT_FORMAT },
-    ] }],
-    generationConfig: { temperature: 0 },
-  };
+  const parts = [];
+  for (const f of files) parts.push({ inline_data: { mime_type: f.mime, data: await blobToBase64(f.blob) } });
+  parts.push({ text: prompt + PROMPT_FORMAT });
   const res = await fetchNet(
     `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.geminiModel)}:generateContent`,
-    { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.geminiKey }, body: JSON.stringify(body) });
+    { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.geminiKey },
+      body: JSON.stringify({ contents: [{ parts }], generationConfig: { temperature: 0 } }) });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = data.error?.message || `HTTP ${res.status}`;
@@ -127,6 +128,12 @@ async function transcribe(item) {
   if (m) { title = m[1].replace(/[*_`#]/g, '').trim(); text = text.slice(m[0].length).trim(); }
   if (cand.finishReason === 'MAX_TOKENS') text += '\n\n[Transkript abgeschnitten – Längenlimit des Modells erreicht]';
   return { title, text };
+}
+const transcribeAudio = (item) => geminiCall([item.audio], PROMPT_AUDIO);
+async function transcribeHand(item) {
+  const files = [];
+  for (const pg of item.pages) files.push(pg.mime.startsWith('image/') ? await scaleImage(pg.blob) : pg);
+  return geminiCall(files, PROMPT_HAND + (files.length > 1 ? PROMPT_PAGES : ''));
 }
 
 async function loadModels() {
@@ -268,60 +275,192 @@ function openFolderPicker() {
   showFolder($('setFolder').value.trim());
 }
 
-function markdownFor(item, baseName) {
-  const d = new Date(item.created);
-  const date = `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  return `# ${item.title || KIND_LABEL[item.kind]}\n\n- Datum: ${date}\n- Typ: ${KIND_LABEL[item.kind]}\n- Original: ${baseName}.${item.ext}\n\n${item.text}\n`;
+const dateText = (ms) => {
+  const d = new Date(ms);
+  return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+function markdownFor(item) {
+  let md = `# ${item.title || kindLabel(item)}\n\n- Datum: ${dateText(item.created)}\n- Typ: ${kindLabel(item)}\n`;
+  if (item.handText) md += `\n## Handschriftliche Notizen\n\n${item.handText}\n`;
+  if (item.audioText) md += `\n## Transkript der Aufnahme\n\n${item.audioText}\n`;
+  return md;
+}
+
+/* ---------- PDF ---------- */
+// Die Standardschrift im PDF kennt nur westeuropäische Zeichen; alles andere wird ersetzt.
+const PDF_EXTRA = '€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ';
+const PDF_MAP = { 'ł': 'l', 'Ł': 'L', 'đ': 'd', 'Đ': 'D', '→': '->', '←': '<-', '↔': '<->', '⇒': '=>', '✓': '[x]', '✔': '[x]', '☑': '[x]', '☐': '[ ]', '✗': '[-]', '≤': '<=', '≥': '>=', '≠': '!=', '≈': '~', '−': '-', '‐': '-', '‑': '-', '\u00a0': ' ', '\u202f': ' ', '\u2009': ' ', '\t': '    ' };
+function pdfSafe(text) {
+  let out = '';
+  for (const ch of text) {
+    const c = ch.codePointAt(0);
+    if ((c >= 32 && c < 127) || (c >= 161 && c <= 255) || PDF_EXTRA.includes(ch)) out += ch;
+    else if (PDF_MAP[ch] !== undefined) out += PDF_MAP[ch];
+    else {
+      const base = ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      out += /^[\x20-\x7e]+$/.test(base) ? base : (c > 0xffff || (c >= 0x2600 && c <= 0x27bf) || c === 0xfe0f ? '' : '?');
+    }
+  }
+  return out;
+}
+async function buildPdf(item) {
+  const doc = new window.jspdf.jsPDF({ unit: 'mm', format: 'a4', compress: true });
+  const M = 20, W = 210 - 2 * M, BOTTOM = 297 - 22;
+  let y = M;
+  const write = (text, { size = 11, bold = false, gap = 0, indent = 0 } = {}) => {
+    doc.setFont('helvetica', bold ? 'bold' : 'normal'); doc.setFontSize(size);
+    const lh = size * 0.3528 * 1.42; // Punkt -> mm, mit Zeilenabstand
+    y += gap;
+    for (const line of doc.splitTextToSize(pdfSafe(text), W - indent)) {
+      if (y + lh > BOTTOM) { doc.addPage(); y = M; }
+      y += lh; doc.text(line, M + indent, y);
+    }
+  };
+  const inline = (t) => t.replace(/\*\*(.+?)\*\*/g, '$1').replace(/__(.+?)__/g, '$1').replace(/`([^`]+)`/g, '$1');
+  const writeMarkdown = (md) => {
+    for (const raw of md.split('\n')) {
+      const line = raw.replace(/\s+$/, '');
+      let m;
+      if (!line.trim()) y += 2.5;
+      else if ((m = line.match(/^(#{1,6})\s+(.*)/))) write(inline(m[2]), { size: m[1].length === 1 ? 14 : m[1].length === 2 ? 13 : 12, bold: true, gap: 2 });
+      else if ((m = line.match(/^(\s*)[-*+•]\s+(.*)/))) write('• ' + inline(m[2]), { indent: 4 + Math.min(3, Math.floor(m[1].length / 2)) * 5 });
+      else if ((m = line.match(/^(\s*)(\d+[.)])\s+(.*)/))) write(`${m[2]} ${inline(m[3])}`, { indent: 4 + Math.min(3, Math.floor(m[1].length / 2)) * 5 });
+      else write(inline(line));
+    }
+  };
+  write(item.title || kindLabel(item), { size: 18, bold: true });
+  write(`${kindLabel(item)} · ${dateText(item.created)}`, { size: 10, gap: 1 });
+  y += 4; doc.setDrawColor(150); doc.line(M, y, M + W, y); y += 2;
+  if (item.handText) { write('Handschriftliche Notizen', { size: 14, bold: true, gap: 4 }); y += 1; writeMarkdown(item.handText); }
+  if (item.audioText) { write('Transkript der Aufnahme', { size: 14, bold: true, gap: 6 }); y += 1; writeMarkdown(item.audioText); }
+  // Fotos der Handschrift als eigene Seiten anhängen
+  let n = 0;
+  for (const pg of item.pages || []) {
+    n += 1;
+    if (!pg.mime.startsWith('image/')) continue;
+    const img = await scaleImage(pg.blob, 1700, 0.8);
+    if (!img.width) continue; // Bildformat vom Gerät nicht lesbar – Original liegt trotzdem in der OneDrive
+    doc.addPage(); y = M;
+    write(`Handschrift – Seite ${n}`, { size: 10 });
+    const maxH = BOTTOM - y - 4, f = Math.min(W / img.width, maxH / img.height);
+    doc.addImage('data:image/jpeg;base64,' + await blobToBase64(img.blob), 'JPEG', M, y + 4, img.width * f, img.height * f);
+  }
+  const total = doc.getNumberOfPages();
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(120);
+  for (let i = 1; i <= total; i++) { doc.setPage(i); doc.text(`Seite ${i} / ${total}`, 105, 297 - 12, { align: 'center' }); }
+  return doc.output('blob');
 }
 
 /* ---------- Verarbeitung ---------- */
 let items = [];
 let running = false;
 
-async function addItem(blob, kind, mime, ext) {
-  const item = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, kind, blob, mime, ext,
-    created: Date.now(), title: '', text: '', stage: 'transkribieren', error: null, errorKind: null };
-  items.unshift(item);
-  await dbPut(item);
-  render();
-  processAll();
-}
-async function addFile(file) {
+const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+function fileInfo(file) {
   const nameExt = file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : '';
   // Manche Android-Dateiauswahlen liefern keinen Typ – dann aus der Endung ableiten
   const mime = (file.type || '').split(';')[0] || Object.keys(EXT_BY_MIME).find((m) => EXT_BY_MIME[m] === nameExt) || '';
-  const kind = mime.startsWith('audio/') ? 'audio' : mime === 'application/pdf' ? 'pdf' : mime.startsWith('image/') ? 'bild' : null;
-  if (!kind) { alert(`Nicht unterstützter Dateityp: ${file.name}`); return; }
-  const ext = EXT_BY_MIME[mime] || nameExt || 'bin';
-  await addItem(file, kind, mime, ext);
+  const type = mime.startsWith('audio/') ? 'audio' : mime === 'application/pdf' || mime.startsWith('image/') ? 'seite' : null;
+  if (!type) { alert(`Nicht unterstützter Dateityp: ${file.name}`); return null; }
+  return { type, part: { blob: file, mime, ext: EXT_BY_MIME[mime] || nameExt || 'bin' } };
+}
+async function createItem(audio, pages, stage) {
+  const item = { id: newId(), created: Date.now(), audio, pages, title: '', audioText: null, handText: null,
+    uploaded: [], stage, error: null, errorKind: null };
+  item.kind = kindOf(item);
+  items.unshift(item);
+  await dbPut(item);
+  render();
+  return item;
+}
+async function finalize(item) {
+  item.kind = kindOf(item); item.stage = 'transkribieren';
+  await dbPut(item); render(); processAll();
+}
+// Ältere Einträge (eine Datei pro Eintrag) auf das neue Format mit Aufnahme + Seiten umstellen
+function migrate(item) {
+  if (!item.blob) return item;
+  const part = { blob: item.blob, mime: item.mime, ext: item.ext };
+  const isAudio = item.kind === 'audio';
+  const out = { ...item, audio: isAudio ? part : null, pages: isAudio ? [] : [part],
+    audioText: isAudio ? item.text || null : null, handText: isAudio ? null : item.text || null, uploaded: [] };
+  delete out.blob; delete out.mime; delete out.ext;
+  out.kind = kindOf(out);
+  return out;
 }
 
 async function processItem(item) {
   if (item.stage === 'transkribieren') {
-    const r = await transcribe(item);
-    item.title = r.title; item.text = r.text; item.stage = 'hochladen';
+    if (item.audio && item.audioText == null) {
+      const r = await transcribeAudio(item);
+      item.audioText = r.text; item.title ||= r.title;
+      await dbPut(item); render();
+    }
+    if (item.pages.length && item.handText == null) {
+      const r = await transcribeHand(item);
+      item.handText = r.text; item.title ||= r.title;
+    }
+    item.stage = 'hochladen';
     await dbPut(item); render();
   }
   if (item.stage === 'hochladen') {
-    const title = cleanName(item.title);
-    const baseName = `${stamp(item.created)}_${title || KIND_LABEL[item.kind].replace(/[ ()]/g, '')}`;
-    if (!item.origUploaded) {
-      await uploadFile(`${baseName}.${item.ext}`, item.blob);
-      item.origUploaded = true; await dbPut(item);
+    const base = `${stamp(item.created)}_${cleanName(item.title) || kindLabel(item)}`;
+    const put = async (name, makeBlob) => {
+      if (item.uploaded.includes(name)) return;
+      await uploadFile(name, await makeBlob());
+      item.uploaded.push(name); await dbPut(item);
+    };
+    if (item.audio) await put(`${base}.${item.audio.ext}`, () => item.audio.blob);
+    for (let i = 0; i < item.pages.length; i++) {
+      await put(`${base}_Seite-${i + 1}.${item.pages[i].ext}`, () => item.pages[i].blob);
     }
+    item.noText = !item.audioText && !item.handText;
     if (!item.noText) {
-      await uploadFile(`${baseName}.md`, new Blob([markdownFor(item, baseName)], { type: 'text/markdown' }));
+      if (cfg.format !== 'md') await put(`${base}.pdf`, () => buildPdf(item));
+      if (cfg.format !== 'pdf') await put(`${base}.md`, () => new Blob([markdownFor(item)], { type: 'text/markdown' }));
     }
-    item.stage = 'fertig'; item.blob = null; item.fileName = baseName;
+    item.stage = 'fertig'; item.audio = null; item.pages = []; item.fileName = base;
     await dbPut(item);
   }
 }
+
+/* ---------- Entwurf: Aufnahme und Handschrift zu einem Eintrag zusammenführen ---------- */
+let draft = null;
+function updateDraftUi() {
+  const n = draft.pages.length;
+  $('pagesTitle').textContent = draft.audio ? 'Aufnahme gespeichert' : 'Handschrift';
+  $('pagesText').textContent = draft.audio
+    ? (n ? 'Möchtest du noch eine Seite hinzufügen?' : 'Möchtest du auch handschriftliche Notizen dazu fotografieren?')
+    : 'Möchtest du noch eine Seite hinzufügen?';
+  $('pagesCount').textContent = n ? `${n} ${n === 1 ? 'Seite' : 'Seiten'} hinzugefügt.` : '';
+  $('btnPagesDone').textContent = n || !draft.audio ? 'Fertig – jetzt transkribieren' : 'Nein, nur die Aufnahme transkribieren';
+}
+function openDraft(item) {
+  draft = item; updateDraftUi();
+  if (!$('dlgPages').open) $('dlgPages').showModal();
+}
+async function addPages(item, files) {
+  for (const f of files) { const info = fileInfo(f); if (info?.type === 'seite') item.pages.push(info.part); }
+  item.kind = kindOf(item);
+  await dbPut(item); render();
+}
+async function onFiles(input, files) {
+  if (draft) { await addPages(draft, files); updateDraftUi(); return; }
+  const infos = files.map(fileInfo).filter(Boolean);
+  const audios = infos.filter((i) => i.type === 'audio').map((i) => i.part);
+  const pages = infos.filter((i) => i.type === 'seite').map((i) => i.part);
+  if (input === 'inCamera' && pages.length) return openDraft(await createItem(null, pages, 'entwurf'));
+  if (audios.length === 1 && !pages.length) return openDraft(await createItem(audios[0], [], 'entwurf'));
+  for (const a of audios) await finalize(await createItem(a, [], 'entwurf'));
+  if (pages.length) await finalize(await createItem(null, pages, 'entwurf')); // gemeinsam gewählte Seiten = ein Dokument
+}
+
 async function processAll() {
   if (running) return;
   running = true;
   try {
     for (;;) {
-      const item = items.filter((i) => i.stage !== 'fertig' && !i.error && !i.busy).pop(); // älteste zuerst
+      const item = items.filter((i) => i.stage !== 'fertig' && i.stage !== 'entwurf' && !i.error && !i.busy).pop(); // älteste zuerst
       if (!item) break;
       item.busy = true; render();
       try { await processItem(item); }
@@ -364,7 +503,7 @@ async function toggleRecord() {
     const mime = (recorder.mimeType || type || 'audio/webm').split(';')[0];
     recorder = null; updateRecordUi();
     const blob = new Blob(recChunks, { type: mime });
-    if (blob.size) await addItem(blob, 'audio', mime, EXT_BY_MIME[mime] || 'webm');
+    if (blob.size) openDraft(await createItem({ blob, mime, ext: EXT_BY_MIME[mime] || 'webm' }, [], 'entwurf'));
   };
   recorder.start(1000);
   recStart = Date.now();
@@ -413,6 +552,7 @@ function setLocked(on) {
   $('app').inert = on;
   if (on) {
     if ($('dlgFolder').open) $('dlgFolder').close();
+    if ($('dlgPages').open) $('dlgPages').close(); // der Entwurf bleibt in der Liste erhalten
     if ($('dlgSettings').open) $('dlgSettings').close();
     $('lockPin').value = ''; $('lockMsg').textContent = '';
     $('btnBio').hidden = !bioEnabled();
@@ -477,25 +617,27 @@ function renderList() {
   $('empty').hidden = items.length > 0;
   $('list').replaceChildren(...items.map((item) => {
     const d = new Date(item.created);
-    const meta = `${KIND_LABEL[item.kind]} · ${pad(d.getDate())}.${pad(d.getMonth() + 1)}. ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const meta = `${kindLabel(item)} · ${pad(d.getDate())}.${pad(d.getMonth() + 1)}. ${pad(d.getHours())}:${pad(d.getMinutes())}`;
     let status, cls;
     if (item.error) { status = item.error; cls = 'err'; }
     else if (item.stage === 'fertig') { status = `✓ In OneDrive/${cfg.folder} abgelegt${item.noText ? ' (ohne Transkript)' : ''}`; cls = 'ok'; }
+    else if (item.stage === 'entwurf') { status = 'Entwurf – noch nicht abgeschlossen'; cls = 'work'; }
     else if (item.busy) { status = item.stage === 'transkribieren' ? 'Wird transkribiert …' : 'Wird hochgeladen …'; cls = 'work'; }
     else { status = 'Wartet …'; cls = 'work'; }
     const li = el('li', { className: 'item' },
       el('div', { className: 'top' },
-        el('span', { className: 'title', textContent: item.title || KIND_LABEL[item.kind] }),
+        el('span', { className: 'title', textContent: item.title || kindLabel(item) }),
         el('span', { className: 'meta', textContent: meta })),
       el('div', { className: `status ${cls}`, textContent: status }));
-    if (item.text) li.append(el('details', {}, el('summary', { textContent: 'Text anzeigen' }), el('pre', { textContent: item.text })));
+    if (textOf(item)) li.append(el('details', {}, el('summary', { textContent: 'Text anzeigen' }), el('pre', { textContent: textOf(item) })));
     const btns = el('div', { className: 'btns' });
+    if (item.stage === 'entwurf') btns.append(el('button', { className: 'small', textContent: 'Fortsetzen', onclick: () => openDraft(item) }));
     if (item.error) {
       btns.append(el('button', { className: 'small', textContent: 'Erneut versuchen',
         onclick: async () => { item.error = null; item.errorKind = null; await dbPut(item); render(); processAll(); } }));
       if (item.stage === 'transkribieren') {
         btns.append(el('button', { className: 'small ghost', textContent: 'Ohne Transkript hochladen',
-          onclick: async () => { item.error = null; item.errorKind = null; item.noText = true; item.stage = 'hochladen'; await dbPut(item); render(); processAll(); } }));
+          onclick: async () => { item.error = null; item.errorKind = null; item.stage = 'hochladen'; await dbPut(item); render(); processAll(); } }));
       }
     }
     if (!item.busy) {
@@ -515,6 +657,7 @@ function openSettings() {
   $('setGeminiModel').value = cfg.geminiModel;
   $('setClientId').value = cfg.clientId;
   $('setFolder').value = cfg.folder;
+  $('setFormat').value = cfg.format;
   $('redirectUri').textContent = redirectUri();
   $('modelsMsg').textContent = '';
   const on = loggedIn();
@@ -530,6 +673,7 @@ function saveSettings() {
   const newId = $('setClientId').value.trim();
   if (newId !== cfg.clientId) logout();
   localStorage.setItem('clientId', newId);
+  localStorage.setItem('format', $('setFormat').value);
   localStorage.setItem('folder', $('setFolder').value.trim().replace(/^\/+|\/+$/g, '') || 'Notizen');
 }
 
@@ -556,7 +700,14 @@ async function init() {
   $('btnAudio').onclick = () => $('inAudio').click();
   $('btnPhoto').onclick = () => $('inPhoto').click();
   for (const id of ['inCamera', 'inAudio', 'inPhoto']) {
-    $(id).onchange = async (e) => { for (const f of [...e.target.files]) await addFile(f); e.target.value = ''; };
+    $(id).onchange = async (e) => { const files = [...e.target.files]; e.target.value = ''; await onFiles(id, files); };
+  }
+  $('btnPagesCamera').onclick = () => $('inCamera').click();
+  $('btnPagesFile').onclick = () => $('inPhoto').click();
+  $('btnPagesLater').onclick = () => $('dlgPages').close();
+  $('dlgPages').onclose = () => { draft = null; render(); };
+  $('btnPagesDone').onclick = async () => { const item = draft; $('dlgPages').close(); if (item) await finalize(item); };
+  {
   }
   $('btnSettings').onclick = openSettings;
   $('btnCancel').onclick = () => $('dlgSettings').close();
@@ -581,7 +732,7 @@ async function init() {
   window.addEventListener('online', () => retry(['netz']));
   window.addEventListener('beforeunload', (e) => { if (recorder) e.preventDefault(); });
 
-  items = (await dbAll()).sort((a, b) => b.created - a.created);
+  items = (await dbAll()).map(migrate).sort((a, b) => b.created - a.created);
   render();
   try { await handleRedirect(); }
   catch (e) { localStorage.setItem('loginError', e.message || String(e)); render(); alert(e.message); }
